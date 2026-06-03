@@ -41,6 +41,8 @@ namespace TrueforceForAll.Core
         private const byte RootGetFn  = 0x0B;  // root getFeature: fn0 | sw-id 0x0B
 
         private const ushort PageRevLights = 0x807A; // LIGHTSYNC effect / rev level
+        private const ushort PageAngle     = 0x8138; // RotationRange — direct-drive (G PRO, RS50)
+        private const ushort PageFfb       = 0x8123; // ForceFeedback — gear-drive (G923); fn6=SET_APERTURE
         private const byte SwId            = 0x0D;   // fn-byte sw-id nibble G HUB uses
 
         public const int LedCount = 10;             // rev level range is 0..10
@@ -73,6 +75,8 @@ namespace TrueforceForAll.Core
         // all HID++ writes go as LONG (0x11, 20 bytes). Set in TryGroup.
         private bool _longOnly;
         private byte _idxRev;       // resolved feature index of page 0x807A
+        private byte _idxAngle;     // resolved feature index of page 0x8138 (0 = not supported)
+        private byte _idxFfb;       // resolved feature index of page 0x8123 (0 = not supported)
         private bool _ready;
         private volatile bool _armed;
         private volatile int  _level;       // target rev level 0..10 (set by SetLevel)
@@ -215,6 +219,28 @@ namespace TrueforceForAll.Core
                 _ready = true;
                 _log($"[RPM-LED] resolved {ResolvedInfo}  (short/long/vlong = "
                      + $"{_short != null}/{_long != null}/{_veryLong != null})");
+
+                byte idxAngle = TryGetFeature(PageAngle);
+                if (idxAngle != 0 && idxAngle != 0xFF)
+                {
+                    _idxAngle = idxAngle;
+                    _log($"[angle] resolved 0x8138 (RotationRange) at index 0x{idxAngle:X2}");
+                }
+                else
+                {
+                    _log("[angle] 0x8138 not found — trying 0x8123 (FFB aperture, gear-drive fallback)");
+                    byte idxFfb = TryGetFeature(PageFfb);
+                    if (idxFfb != 0 && idxFfb != 0xFF)
+                    {
+                        _idxFfb = idxFfb;
+                        _log($"[angle] resolved 0x8123 (ForceFeedback/aperture) at index 0x{idxFfb:X2}");
+                    }
+                    else
+                    {
+                        _log("[angle] neither 0x8138 nor 0x8123 resolved — operating angle not available");
+                    }
+                }
+
                 return true;
             }
             catch (Exception ex)
@@ -444,6 +470,169 @@ namespace TrueforceForAll.Core
         private void WriteLong(byte[] r)
         {
             if (_long != null) _long.Write(r); else _short?.Write(r);
+        }
+        private void WriteVeryLong(byte[] r)
+        {
+            if (_veryLong != null) _veryLong.Write(r);
+            else if (_long != null) _long.Write(r);
+            else _short?.Write(r);
+        }
+
+        // ---- Operating angle (feature 0x8138) ----------------------------------
+
+        /// <summary>Read the wheel's current operating angle in degrees, or -1
+        /// on failure. Caller must hold _io.</summary>
+        private int ReadCurrentAngle()
+        {
+            if (_idxAngle == 0) return -1;
+            var req = new byte[_longOnly ? LenLong : LenShort];
+            req[0] = _longOnly ? RepLong : RepShort;
+            req[1] = DevWired; req[2] = _idxAngle; req[3] = Fn(1); // fn1 = GET
+            try { (_longOnly ? _long : _short).Write(req); }
+            catch (Exception ex) { _log($"[angle] GET write failed: {ex.Message}"); return -1; }
+
+            foreach (var s in _longOnly ? new[] { _long } : new[] { _long, _veryLong, _short })
+            {
+                if (s == null) continue;
+                var resp = new byte[LenVeryLong];
+                int n;
+                try { n = s.Read(resp, 0, resp.Length); }
+                catch (TimeoutException) { continue; }
+                catch (Exception ex) { _log($"[angle] GET read failed: {ex.Message}"); continue; }
+                if (n < 7) continue;
+                if (resp[1] != DevWired || resp[2] != _idxAngle) continue;
+                if (resp[3] == 0xFF) { _log("[angle] HID++ error on GET"); return -1; }
+                return (resp[4] << 8) | resp[5];
+            }
+            _log("[angle] GET: no matching reply received");
+            return -1;
+        }
+
+        /// <summary>Set the wheel's operating angle (lock-to-lock range).
+        /// Uses 0x8138 fn2 for direct-drive wheels (G PRO, RS50) or
+        /// a 4-packet sequence via 0x8123 for gear-drive wheels (G923).
+        /// Degrees are clamped to [90, 2700] and rounded to the nearest 10°.</summary>
+        public void SetOperatingAngle(int degrees)
+        {
+            lock (_io)
+            {
+                if (!_ready)
+                {
+                    _log("[angle] SetOperatingAngle called before channel is ready");
+                    return;
+                }
+
+                bool useAngle = _idxAngle != 0;
+                bool useFfb   = _idxFfb   != 0;
+                if (!useAngle && !useFfb)
+                {
+                    _log("[angle] neither 0x8138 nor 0x8123 resolved — cannot set operating angle");
+                    return;
+                }
+
+                degrees = Math.Max(90, Math.Min(2700, (degrees / 10) * 10));
+                _log($"[angle] setting operating angle to {degrees}° via {(useAngle ? "0x8138" : "0x8123 sequence")}");
+
+                if (useAngle)
+                {
+                    // Direct-drive (G PRO, RS50): single SET command on feature 0x8138 fn2.
+                    int current = ReadCurrentAngle();
+                    _log(current >= 0
+                        ? $"[angle] current: {current}° → {degrees}°"
+                        : $"[angle] current unreadable → {degrees}°");
+
+                    var cmd = new byte[_longOnly ? LenLong : LenShort];
+                    cmd[0] = _longOnly ? RepLong : RepShort;
+                    cmd[1] = DevWired; cmd[2] = _idxAngle; cmd[3] = Fn(2);
+                    cmd[4] = (byte)(degrees >> 8);
+                    cmd[5] = (byte)(degrees & 0xFF);
+                    try
+                    {
+                        (_longOnly ? _long : _short).Write(cmd);
+                        _log($"[angle] 0x8138 fn2 sent: {degrees}°");
+                    }
+                    catch (Exception ex) { _log($"[angle] 0x8138 write failed: {ex.Message}"); }
+                    return;
+                }
+
+                // Gear-drive (G923): 6-packet sequence matching GHub's cold-start
+                // initialization capture (2026-06-02, G923 Xbox/PC C26E).
+                // sw_id nibble 0xA matches GHub startup (slider-change used 0xE).
+                // Feature index 0x14 is hardcoded from capture; _idxFfb (0x0B) is
+                // resolved dynamically via getFeature(0x8123).
+                byte swA(int fn) => (byte)((fn << 4) | 0x0A);
+                byte hi = (byte)(degrees >> 8);
+                byte lo = (byte)(degrees & 0xFF);
+
+                try
+                {
+                    // Pre-init A: feat 0x0a fn2 with params 04 01 02 03 04 — GHub sends this
+                    // ~150ms before the angle sequence (startup capture frame 2743).  Appears
+                    // to be an FFB session registration (enables effect uploads / aperture
+                    // changes). GHub then polls fn1 five times before continuing; we wait a
+                    // flat 150ms instead (fire-and-forget).
+                    var reg = new byte[LenLong];
+                    reg[0] = RepLong; reg[1] = DevWired; reg[2] = 0x0A; reg[3] = swA(2);
+                    reg[4] = 0x04; reg[5] = 0x01; reg[6] = 0x02; reg[7] = 0x03; reg[8] = 0x04;
+                    WriteLong(reg);
+                    _log("[angle] pre-init A: feat 0x0a fn2 (FFB session reg) sent");
+                    Thread.Sleep(150);
+
+                    // Pre-init B: feat 0x14 fn2 items 0-3 with zeros — GHub always clears
+                    // each item immediately before the angle-setting sequence (startup capture
+                    // 2026-06-02, frames 2658/2667/2675/2687 at t=8.58-8.60s).
+                    for (byte i = 0; i < 4; i++)
+                    {
+                        var pre = new byte[LenLong];
+                        pre[0] = RepLong; pre[1] = DevWired; pre[2] = 0x14; pre[3] = swA(2);
+                        pre[4] = i;  // item index, remaining params zero
+                        WriteLong(pre);
+                        Thread.Sleep(5);
+                    }
+                    _log("[angle] pre-init B: feat 0x14 fn2 items 0-3 cleared");
+
+                    // p1: feat 0x14 fn3, item-0 params — precedes SET_APERTURE.
+                    var p1 = new byte[LenLong];
+                    p1[0] = RepLong; p1[1] = DevWired; p1[2] = 0x14; p1[3] = swA(3);
+                    p1[4] = 0x00; p1[5] = 0x64; p1[6] = 0x32;
+                    WriteLong(p1);
+                    Thread.Sleep(5);
+                    _log("[angle] p1 sent (feat 0x14 fn3 item-0)");
+
+                    // p2: feat 0x8123 fn6 = SET_APERTURE, 16-bit big-endian degrees.
+                    var p2 = new byte[LenLong];
+                    p2[0] = RepLong; p2[1] = DevWired; p2[2] = _idxFfb; p2[3] = swA(6);
+                    p2[4] = hi; p2[5] = lo;
+                    WriteLong(p2);
+                    Thread.Sleep(5);
+                    _log($"[angle] p2 sent (feat 0x8123 fn6 SET_APERTURE {degrees}°)");
+
+                    // p3: feat 0x8123 fn2 VERY_LONG — spring/centering profile.
+                    // Byte[4]=0x00, [5]=0x86 from startup capture; 7FFF at [10][11] and [20][21].
+                    var p3 = new byte[LenVeryLong];
+                    p3[0] = RepVeryLong; p3[1] = DevWired; p3[2] = _idxFfb; p3[3] = swA(2);
+                    p3[4] = 0x00; p3[5] = 0x86;
+                    p3[10] = 0x7F; p3[11] = 0xFF;
+                    p3[20] = 0x7F; p3[21] = 0xFF;
+                    WriteVeryLong(p3);
+                    Thread.Sleep(5);
+                    _log("[angle] p3 sent (feat 0x8123 fn2 spring params)");
+
+                    // p4-p6: feat 0x14 fn3, items 1-3 (follow spring params in capture).
+                    for (byte i = 1; i <= 3; i++)
+                    {
+                        var px = new byte[LenLong];
+                        px[0] = RepLong; px[1] = DevWired; px[2] = 0x14; px[3] = swA(3);
+                        px[4] = i; px[5] = 0x64; px[6] = 0x32;
+                        WriteLong(px);
+                        Thread.Sleep(5);
+                        _log($"[angle] p{3 + i} sent (feat 0x14 fn3 item-{i})");
+                    }
+
+                    _log($"[angle] 6-packet sequence complete: {degrees}°");
+                }
+                catch (Exception ex) { _log($"[angle] sequence write failed: {ex.Message}"); }
+            }
         }
 
         public void Dispose()

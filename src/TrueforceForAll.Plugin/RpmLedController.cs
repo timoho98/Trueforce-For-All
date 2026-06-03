@@ -137,6 +137,8 @@ namespace TrueforceForAll.Plugin
                     bool ok = false;
                     try { ok = _channel.OpenAndResolve(); }
                     catch (Exception ex) { _log($"[RPM-LED] open threw: {ex.Message}"); }
+                    if (ok)
+                        _channel.SetOperatingAngle(540);
                     Interlocked.Exchange(ref _openState, ok ? 2 : 3);
                 });
                 return false;
@@ -166,6 +168,7 @@ namespace TrueforceForAll.Plugin
                          "Check the log above for which interfaces were probed.");
                     return 0;
                 }
+                _channel.SetOperatingAngle(540);
             }
 
             // Rev-level sweep using the real (captured) G PRO protocol: walk
